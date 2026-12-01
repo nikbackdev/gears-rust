@@ -1,0 +1,129 @@
+name: Construct planner eval (nightly)
+
+# Runs the planner evaluation of the construct gear against a real model and
+# fails when a precision or recall score falls under its floor. The scores are
+# shown in the run summary.
+#
+# It reads one repository secret and two repository variables:
+#   secret   CONSTRUCT_EVAL_API_KEY       the model key
+#   variable CONSTRUCT_EVAL_URL           the chat-completions endpoint
+#   variable CONSTRUCT_EVAL_MODEL         the model name
+#   variable CONSTRUCT_EVAL_API_KEY_HEADER (optional) header that carries the key
+#                                          instead of `Authorization: Bearer`
+# When the secret or either required variable is missing, the run skips with a
+# message in its summary and ends green.
+#
+# Only the persona test runs. The older decision test is below its own target
+# and stays out until that is fixed.
+#
+# To manually trigger: Actions → Construct planner eval (nightly) → Run workflow.
+on:
+  schedule:
+    - cron: '0 3 * * *'   # 03:00 UTC daily
+  workflow_dispatch:
+
+concurrency:
+  group: construct-eval-nightly-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: full
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  planner-eval:
+    name: Planner eval
+    runs-on: ${{ (vars.GEARS_FORCE_GITHUB_HOSTED == 'true' || github.repository != 'constructorfabric/gears-rust' || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository)) && 'ubuntu-latest' || 'gears-large' }}
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: "-C debuginfo=0"
+      CONSTRUCT_EVAL_API_KEY: ${{ secrets.CONSTRUCT_EVAL_API_KEY }}
+      CONSTRUCT_EVAL_URL: ${{ vars.CONSTRUCT_EVAL_URL }}
+      CONSTRUCT_EVAL_MODEL: ${{ vars.CONSTRUCT_EVAL_MODEL }}
+      CONSTRUCT_EVAL_API_KEY_HEADER: ${{ vars.CONSTRUCT_EVAL_API_KEY_HEADER }}
+    steps:
+      - name: Check the model settings
+        id: gate
+        run: |
+          missing=""
+          [ -n "$CONSTRUCT_EVAL_API_KEY" ] || missing="$missing secret CONSTRUCT_EVAL_API_KEY"
+          [ -n "$CONSTRUCT_EVAL_URL" ] || missing="$missing variable CONSTRUCT_EVAL_URL"
+          [ -n "$CONSTRUCT_EVAL_MODEL" ] || missing="$missing variable CONSTRUCT_EVAL_MODEL"
+          if [ -n "$missing" ]; then
+            echo "run=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Planner eval skipped: not set:$missing"
+            {
+              echo "### Planner eval skipped"
+              echo
+              echo "Not set in this repository:$missing."
+              echo "Add them under Settings → Secrets and variables → Actions to run the eval."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install protoc
+        if: steps.gate.outputs.run == 'true' && runner.environment == 'github-hosted'
+        uses: taiki-e/install-action@c509219cf42fba86913069efd0ade2458c59337b # v2.90.1
+        with:
+          tool: protoc@3.34.1
+
+      - name: Install Go (required for aws-lc-fips-sys FIPS build)
+        if: steps.gate.outputs.run == 'true'
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.21.x'
+          cache: false
+
+      - name: Install Rust toolchain from rust-toolchain.toml
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup show
+
+      - name: Set up the shared build cache
+        if: steps.gate.outputs.run == 'true'
+        id: cache
+        uses: ./.github/actions/ci-cache
+        with:
+          rust: true
+          downloads: |
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          downloads-key: cargo-${{ hashFiles('**/Cargo.lock') }}
+          downloads-restore-keys: cargo-
+
+      - name: Cache Cargo/target
+        if: steps.gate.outputs.run == 'true' && steps.cache.outputs.mode == 'none'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+          cache-targets: false
+          shared-key: construct-eval-${{ hashFiles('rust-toolchain.toml') }}
+
+      - name: Run the planner eval
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          set -o pipefail
+          cargo test --locked -p cf-gears-construct --test planner_eval \
+            -- --ignored --exact --nocapture the_planner_holds_its_floors_on_every_persona \
+            2>&1 | tee eval.log
+
+      - name: Show the scores
+        if: ${{ !cancelled() && steps.gate.outputs.run == 'true' }}
+        run: |
+          {
+            echo "### Planner eval"
+            echo
+            echo '```'
+            grep -vE '^\s*(Compiling|Downloaded|Downloading|Finished|Running|warning:)' eval.log | tail -n 120
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
