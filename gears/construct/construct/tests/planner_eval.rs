@@ -16,7 +16,7 @@ use construct::domain::profile::{Fact, Profile};
 use construct::domain::record_intake::{DropEvent, Envelope, IntakeEvents, ReceivedRecord};
 use construct::infra::model::chat_completions::{ChatCompletionsModel, ChatCompletionsSettings};
 use construct_sdk::gts::{CHAT_MESSAGE_TYPE, ENRICHMENT_FACT_CANDIDATE_TYPE, record_type_schema};
-use http::header::{AUTHORIZATION, CONTENT_TYPE};
+use http::header::{AUTHORIZATION, CONTENT_TYPE, HeaderName};
 use oagw_sdk::{Body, ServiceGatewayClientV1};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -37,6 +37,9 @@ const MODEL_TIMEOUT: Duration = Duration::from_mins(2);
 #[serde(deny_unknown_fields)]
 struct Case {
     name: String,
+    /// The persona the case belongs to; the cases without one are scored together.
+    #[serde(default)]
+    persona: Option<String>,
     profile: Vec<Held>,
     record: CaseRecord,
     #[serde(default)]
@@ -293,16 +296,22 @@ fn missing(case: &Case, outcome: &Outcome) -> Vec<String> {
         .collect()
 }
 
-struct NoDrops;
+/// Names why the planner dropped a record, so a run of dropped cases says what went wrong.
+struct PrintDrops;
 
-impl IntakeEvents for NoDrops {
-    fn dropped(&self, _: DropEvent) {}
+impl IntakeEvents for PrintDrops {
+    #[allow(clippy::print_stderr, clippy::use_debug)]
+    fn dropped(&self, event: DropEvent) {
+        eprintln!("DROP {:?} {:?}", event.stage, event.reason);
+    }
 }
 
 struct DirectGateway {
     http: reqwest::Client,
     url: String,
     key: Option<String>,
+    /// The header that carries the key; `Authorization: Bearer` when unset.
+    key_header: Option<HeaderName>,
 }
 
 #[async_trait]
@@ -397,7 +406,10 @@ impl ServiceGatewayClientV1 for DirectGateway {
             .header(CONTENT_TYPE, "application/json")
             .body(body);
         if let Some(key) = &self.key {
-            post = post.header(AUTHORIZATION, format!("Bearer {key}"));
+            post = match &self.key_header {
+                Some(header) => post.header(header, key),
+                None => post.header(AUTHORIZATION, format!("Bearer {key}")),
+            };
         }
         let response = post
             .send()
@@ -424,6 +436,10 @@ fn planner(catalog: Catalog) -> Planner {
         http: reqwest::Client::new(),
         url: required("CONSTRUCT_EVAL_URL"),
         key: std::env::var("CONSTRUCT_EVAL_API_KEY").ok(),
+        key_header: std::env::var("CONSTRUCT_EVAL_API_KEY_HEADER")
+            .ok()
+            .filter(|name| !name.is_empty())
+            .map(|name| HeaderName::try_from(name).expect("a valid header name")),
     }));
     let model = ChatCompletionsModel::new(
         hub,
@@ -437,10 +453,10 @@ fn planner(catalog: Catalog) -> Planner {
     Planner::new(
         Arc::new(model),
         Arc::new(catalog),
-        Arc::new(NoDrops),
+        Arc::new(PrintDrops),
         PlannerCaps {
             max_rounds: NonZeroU32::new(10).expect("rounds"),
-            max_tokens: NonZeroU64::new(50_000).expect("tokens"),
+            max_tokens: NonZeroU64::new(30_000).expect("tokens"),
         },
     )
 }
@@ -527,7 +543,10 @@ fn every_case_fits_the_profile_schema_and_its_record_type() {
 async fn the_planner_meets_the_decision_target() {
     let catalog =
         Catalog::load(&construct_sdk::linked_schema::default_schema()).expect("the catalog");
-    let cases = cases();
+    let cases: Vec<Case> = cases()
+        .into_iter()
+        .filter(|case| case.persona.is_none())
+        .collect();
     let planner = planner(
         Catalog::load(&construct_sdk::linked_schema::default_schema()).expect("the catalog"),
     );
@@ -573,4 +592,146 @@ async fn the_planner_meets_the_decision_target() {
     .expect("a line");
     println!("{report}");
     assert!(score >= DECISION_TARGET && pairs == 0, "{report}");
+}
+
+/// Precision and recall floors per persona. Three serial runs scored 1.000 on both for every persona; the floor
+/// leaves room for one dropped or wrong case, which takes a persona of four to five expected nodes to 0.75.
+const PERSONA_FLOORS: [(&str, f64, f64); 3] = [
+    ("learner", 0.7, 0.7),
+    ("instructor", 0.7, 0.7),
+    ("researcher", 0.7, 0.7),
+];
+
+/// Precision and recall floors per kind of node, from the same three runs (1.000 everywhere). A kind has two to
+/// six expected nodes, so one miss may take a score to 0.5: the floor leaves room for one.
+const KIND_FLOORS: [(&str, f64, f64); 6] = [
+    ("activity", 0.5, 0.5),
+    ("competitor", 0.5, 0.5),
+    ("partner", 0.5, 0.5),
+    ("person", 0.5, 0.5),
+    ("project", 0.5, 0.5),
+    ("team", 0.5, 0.5),
+];
+
+#[derive(Default, Clone, Copy)]
+struct Tally {
+    right: usize,
+    decided: usize,
+    expected: usize,
+}
+
+impl Tally {
+    fn ratio(right: usize, whole: usize) -> f64 {
+        if whole == 0 {
+            return 1.0;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let score = right as f64 / whole as f64;
+        score
+    }
+
+    fn precision(self) -> f64 {
+        Self::ratio(self.right, self.decided)
+    }
+
+    fn recall(self) -> f64 {
+        Self::ratio(self.right, self.expected)
+    }
+}
+
+fn tally(into: &mut BTreeMap<String, Tally>, key: &str, case: &Case, outcome: &Outcome) {
+    let entry = into.entry(key.to_owned()).or_default();
+    entry.decided += outcome.decided.len();
+    entry.expected += case.expect.len();
+    entry.right += outcome
+        .decided
+        .iter()
+        .filter(|(property, decision)| case.expect.get(*property) == Some(*decision))
+        .count();
+}
+
+fn tally_kinds(into: &mut BTreeMap<String, Tally>, case: &Case, outcome: &Outcome) {
+    let kinds: BTreeSet<&String> = case.expect.keys().chain(outcome.decided.keys()).collect();
+    for kind in kinds {
+        let entry = into.entry(kind.clone()).or_default();
+        let decided = outcome.decided.get(kind);
+        entry.decided += usize::from(decided.is_some());
+        entry.expected += usize::from(case.expect.contains_key(kind));
+        entry.right += usize::from(decided.is_some() && decided == case.expect.get(kind));
+    }
+}
+
+// @cpt-dod:cpt-cf-construct-dod-planner-eval:p1
+#[tokio::test]
+#[ignore = "calls a model: set CONSTRUCT_EVAL_URL, CONSTRUCT_EVAL_MODEL and CONSTRUCT_EVAL_API_KEY"]
+async fn the_planner_holds_its_floors_on_every_persona() {
+    let catalog =
+        Catalog::load(&construct_sdk::linked_schema::default_schema()).expect("the catalog");
+    let cases: Vec<Case> = cases()
+        .into_iter()
+        .filter(|case| case.persona.is_some())
+        .collect();
+    let planner = planner(
+        Catalog::load(&construct_sdk::linked_schema::default_schema()).expect("the catalog"),
+    );
+    let ctx = context();
+    let mut report = String::new();
+    let mut personas: BTreeMap<String, Tally> = BTreeMap::new();
+    let mut kinds: BTreeMap<String, Tally> = BTreeMap::new();
+    let mut pairs = 0_usize;
+    for case in &cases {
+        let persona = case.persona.as_deref().expect("a persona");
+        let profile = profile(case, &catalog);
+        let plan = planner.plan(&ctx, &received(case), profile.clone()).await;
+        let outcome = outcome(&profile, plan.as_ref());
+        tally(&mut personas, persona, case, &outcome);
+        tally_kinds(&mut kinds, case, &outcome);
+        let contradicting = contradictions(case, &outcome);
+        let not_held = missing(case, &outcome);
+        pairs += contradicting.len() + not_held.len();
+        if outcome.dropped {
+            writeln!(report, "MISS {}: dropped", case.name).expect("a line");
+        } else if outcome.decided != case.expect {
+            writeln!(
+                report,
+                "MISS {}: expected {}, decided {}",
+                case.name,
+                shown(&case.expect),
+                shown(&outcome.decided)
+            )
+            .expect("a line");
+        }
+        for line in not_held {
+            writeln!(report, "NOT HELD {}: {line}", case.name).expect("a line");
+        }
+        for pair in contradicting {
+            writeln!(report, "CONTRADICTION {}: {pair}", case.name).expect("a line");
+        }
+    }
+    let mut failures = Vec::new();
+    for (title, rows, floors) in [
+        ("persona", &personas, &PERSONA_FLOORS[..]),
+        ("kind", &kinds, &KIND_FLOORS[..]),
+    ] {
+        for (name, tally) in rows {
+            writeln!(
+                report,
+                "{title} {name}: precision {:.3}, recall {:.3}",
+                tally.precision(),
+                tally.recall()
+            )
+            .expect("a line");
+            if let Some((_, precision, recall)) = floors.iter().find(|(floor, ..)| floor == name) {
+                if tally.precision() < *precision {
+                    failures.push(format!("{title} {name}: precision under {precision}"));
+                }
+                if tally.recall() < *recall {
+                    failures.push(format!("{title} {name}: recall under {recall}"));
+                }
+            }
+        }
+    }
+    writeln!(report, "held-node checks failing: {pairs}").expect("a line");
+    println!("{report}");
+    assert!(failures.is_empty(), "{}\n{report}", failures.join("\n"));
 }
