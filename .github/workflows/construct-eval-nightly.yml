@@ -21,6 +21,8 @@ on:
   schedule:
     - cron: '0 3 * * *'   # 03:00 UTC daily
   workflow_dispatch:
+  push:
+    branches: [eval-nightly-try]
 
 concurrency:
   group: construct-eval-nightly-${{ github.event_name }}-${{ github.ref }}
